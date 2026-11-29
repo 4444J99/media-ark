@@ -1695,8 +1695,19 @@ def prune_manifest_state(
     }
 
 
-def load_index_records(out_root: Path) -> List[Dict[str, Any]]:
-    index_path = out_root / "index.jsonl"
+def load_index_records(
+    out_root: Path, index_file: Optional[Path] = None
+) -> List[Dict[str, Any]]:
+    """Load the capture index rows.
+
+    By default the index is ``out_root / "index.jsonl"``. Pass
+    ``index_file`` to read a differently-named index file instead:
+    a caller that accepts an explicit ``--index`` path must read the
+    file the caller named, not whatever ``index.jsonl`` happens to sit
+    beside it (photos-universe issue #56 review: ``--index`` naming
+    anything but ``index.jsonl`` silently read the wrong file).
+    """
+    index_path = index_file if index_file is not None else out_root / "index.jsonl"
     if not index_path.exists():
         return []
     rows: List[Dict[str, Any]] = []
