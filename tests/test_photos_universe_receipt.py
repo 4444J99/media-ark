@@ -249,7 +249,9 @@ class TestAggregate(PhotosUniverseFixture):
         candidate = payload["candidates"][0]
         self.assertTrue(candidate["candidate_id"].startswith("cand-"))
         self.assertEqual(candidate["candidate_id"],
-                         pu.stable_candidate_id(self.sha_b[:12], "processed"))
+                         pu.stable_candidate_id(
+                             self.sha_b[:12], "processed",
+                             pu._file_key(f"{PRIVATE_DIR}/IMG_b.jpg")))
         self.assertEqual(candidate["predicates"], list(pu.DEFAULT_PREDICATES))
 
     def test_no_hashes_or_paths_in_any_emitted_text(self) -> None:
@@ -429,6 +431,235 @@ class TestCli(PhotosUniverseFixture):
         from src.media_ark import process_captures as pc
         loaded = pc.load_config_file(str(example))
         self.assertEqual(loaded["photos-universe"], section)
+
+
+class TestIndexFileRespected(unittest.TestCase):
+    """Regression: --index must read the file it names (PR #63 review).
+
+    Before the fix, collect_records passed only index_path.parent to
+    load_index_records, which always opened <out>/index.jsonl -- so a
+    --index naming snapshot.jsonl silently read the wrong file (or
+    nothing) while index_present still reported true.
+    """
+
+    def test_named_index_file_is_read_not_index_jsonl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_root = root / "out"
+            out_root.mkdir()
+            (out_root / "manifest.json").write_text(
+                json.dumps({"processed": {}, "duplicates": {}}),
+                encoding="utf-8")
+            sha_decoy = _sha(b"decoy-content")
+            sha_named = _sha(b"named-content")
+            # Decoy index.jsonl: a qualifying image row for another file.
+            (out_root / "index.jsonl").write_text(
+                json.dumps(_index_row(
+                    sha_decoy[:12], f"{PRIVATE_DIR}/IMG_decoy.jpg",
+                    f"{PRIVATE_HOME}/x.jpg", sha_decoy, "image",
+                    "processed", "2026-06-29T18:24:31Z",
+                    thumbnail="t.jpg", ocr_text="decoy")) + "\n",
+                encoding="utf-8")
+            # The file --index actually names: one qualifying image row.
+            (out_root / "snapshot.jsonl").write_text(
+                json.dumps(_index_row(
+                    sha_named[:12], f"{PRIVATE_DIR}/IMG_named.jpg",
+                    f"{PRIVATE_HOME}/y.jpg", sha_named, "image",
+                    "processed", "2026-07-04T12:00:00Z",
+                    thumbnail="t.jpg", ocr_text="named")) + "\n",
+                encoding="utf-8")
+            reports = root / "reports"
+            rc = pu.main([
+                "--manifest", str(out_root / "manifest.json"),
+                "--index", str(out_root / "snapshot.jsonl"),
+                "--aggregate-out", str(reports),
+                "--docs-out", str(root / "docs.md"),
+            ])
+            self.assertEqual(rc, 0)
+            agg = json.loads(
+                (reports / "photos-universe-aggregate.json")
+                .read_text(encoding="utf-8"))
+            # Only the named file's row was read (the decoy would make 2).
+            self.assertEqual(agg["inventory"]["total"], 1)
+            payload = json.loads(
+                (reports / "portvs-candidates.json")
+                .read_text(encoding="utf-8"))
+            self.assertEqual(len(payload["candidates"]), 1)
+            self.assertEqual(
+                payload["candidates"][0]["candidate_id"],
+                pu.stable_candidate_id(
+                    sha_named[:12], "processed",
+                    pu._file_key(f"{PRIVATE_DIR}/IMG_named.jpg")))
+
+
+class TestOutputPathGuard(PhotosUniverseFixture):
+    """Regression: outputs must never land inside the private evidence dir
+    (PR #63 review). _write_text replaces any existing file at the path,
+    so an unguarded --docs-out inside the evidence dir would overwrite
+    private evidence, contradicting the read-only guarantee.
+    """
+
+    def _base_args(self):
+        return [
+            "--private-evidence-dir", str(self.evidence),
+            "--manifest", str(self.manifest_path),
+            "--index", str(self.index_path),
+        ]
+
+    def test_docs_out_inside_evidence_dir_rejected(self) -> None:
+        target = self.evidence / "receipt.md"
+        with self.assertRaises(SystemExit):
+            pu.main(self._base_args() + [
+                "--aggregate-out", str(self.aggregate_out),
+                "--docs-out", str(target),
+            ])
+        self.assertFalse(target.exists())
+        self.assertEqual(sorted(p.name for p in self.evidence.iterdir()),
+                         ["IMG_20260629_182431.jpg",
+                          "IMG_20260704_120000.png",
+                          "VID_20260801_090000.mp4"])
+
+    def test_aggregate_out_inside_evidence_dir_rejected(self) -> None:
+        target = self.evidence / "reports"
+        with self.assertRaises(SystemExit):
+            pu.main(self._base_args() + [
+                "--aggregate-out", str(target),
+                "--docs-out", str(self.docs_out),
+            ])
+        self.assertFalse(target.exists())
+
+    def test_aggregate_out_equal_to_evidence_dir_rejected(self) -> None:
+        with self.assertRaises(SystemExit):
+            pu.main(self._base_args() + [
+                "--aggregate-out", str(self.evidence),
+                "--docs-out", str(self.docs_out),
+            ])
+
+
+class TestPerFileCandidateTokens(PhotosUniverseFixture):
+    """Regression: duplicate files must get distinct candidate tokens
+    (PR #63 review). Before the fix the token covered only record id +
+    status, which a canonical file and its duplicate share -- so with
+    predicates omitting not-duplicate (e.g. ["image"]) the hand-off
+    listed two indistinguishable entries for one token.
+    """
+
+    def test_duplicate_files_get_distinct_tokens(self) -> None:
+        config = self.root / "config.json"
+        config.write_text(json.dumps({
+            "photos-universe": {
+                "private_evidence_dir": str(self.evidence),
+                "aggregate_out": str(self.aggregate_out),
+                "candidate_predicates": ["image"],
+            },
+        }), encoding="utf-8")
+        rc = pu.main([
+            "--config", str(config),
+            "--manifest", str(self.manifest_path),
+            "--index", str(self.index_path),
+            "--docs-out", str(self.docs_out),
+        ])
+        self.assertEqual(rc, 0)
+        payload = json.loads(
+            (self.aggregate_out / "portvs-candidates.json")
+            .read_text(encoding="utf-8"))
+        # A, A-duplicate and B all qualify under ["image"].
+        self.assertEqual(len(payload["candidates"]), 3)
+        ids = [c["candidate_id"] for c in payload["candidates"]]
+        self.assertEqual(len(set(ids)), 3)
+        self.assertEqual(set(ids), {
+            pu.stable_candidate_id(
+                self.sha_a[:12], "processed",
+                pu._file_key(f"{PRIVATE_DIR}/IMG_a.jpg")),
+            pu.stable_candidate_id(
+                self.sha_a[:12], "duplicate",
+                pu._file_key(f"{PRIVATE_DIR}/IMG_a_copy.jpg")),
+            pu.stable_candidate_id(
+                self.sha_b[:12], "processed",
+                pu._file_key(f"{PRIVATE_DIR}/IMG_b.jpg")),
+        })
+
+
+class TestDerivedInputPaths(unittest.TestCase):
+    """Regression: --manifest/--index default to the configured pipeline
+    out directory (PR #63 review). The example config sets the
+    pipeline's out to .capture-automation, but the generator kept
+    looking in .media-ark/ -- so the documented --config invocation
+    produced an empty receipt with missing-input blockers.
+    """
+
+    def _one_record_inputs(self, pipe_out: Path) -> None:
+        sha = _sha(b"derived-content")
+        manifest = {"processed": {
+            f"{PRIVATE_DIR}/IMG_x.jpg": _manifest_entry(
+                f"{PRIVATE_HOME}/x.jpg", sha, "processed",
+                processed_at="2026-07-04T12:05:00Z"),
+        }, "duplicates": {}}
+        (pipe_out / "manifest.json").write_text(
+            json.dumps(manifest), encoding="utf-8")
+        (pipe_out / "index.jsonl").write_text(
+            json.dumps(_index_row(
+                sha[:12], f"{PRIVATE_DIR}/IMG_x.jpg",
+                f"{PRIVATE_HOME}/x.jpg", sha, "image", "processed",
+                "2026-07-04T12:00:00Z",
+                thumbnail="t.jpg", ocr_text="derived")) + "\n",
+            encoding="utf-8")
+
+    def test_config_out_supplies_manifest_and_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pipe_out = root / ".capture-automation"
+            pipe_out.mkdir()
+            self._one_record_inputs(pipe_out)
+            reports = root / "reports"
+            config = root / "config.json"
+            config.write_text(json.dumps({
+                "out": str(pipe_out),
+                "photos-universe": {"aggregate_out": str(reports)},
+            }), encoding="utf-8")
+            rc = pu.main([
+                "--config", str(config),
+                "--docs-out", str(root / "docs.md"),
+            ])
+            self.assertEqual(rc, 0)
+            agg = json.loads(
+                (reports / "photos-universe-aggregate.json")
+                .read_text(encoding="utf-8"))
+            self.assertEqual(agg["inventory"]["total"], 1)
+            predicates = [b["predicate"] for b in agg["blockers"]]
+            self.assertNotIn("media-ark-manifest-missing", predicates)
+            self.assertNotIn("media-ark-index-missing", predicates)
+            # The index row is rich (thumbnail + OCR): the record qualifies.
+            self.assertEqual(agg["triptych_candidates"]["count"], 1)
+
+    def test_explicit_cli_index_overrides_derived_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pipe_out = root / ".capture-automation"
+            pipe_out.mkdir()
+            self._one_record_inputs(pipe_out)
+            reports = root / "reports"
+            config = root / "config.json"
+            config.write_text(json.dumps({
+                "out": str(pipe_out),
+                "photos-universe": {"aggregate_out": str(reports)},
+            }), encoding="utf-8")
+            rc = pu.main([
+                "--config", str(config),
+                "--index", str(root / "no-such-index.jsonl"),
+                "--docs-out", str(root / "docs.md"),
+            ])
+            self.assertEqual(rc, 0)
+            agg = json.loads(
+                (reports / "photos-universe-aggregate.json")
+                .read_text(encoding="utf-8"))
+            # Manifest still found (derived); the derived index was NOT
+            # read -- the record is manifest-only, so no candidate.
+            self.assertEqual(agg["inventory"]["total"], 1)
+            self.assertEqual(agg["triptych_candidates"]["count"], 0)
+            predicates = [b["predicate"] for b in agg["blockers"]]
+            self.assertIn("media-ark-index-missing", predicates)
+            self.assertNotIn("media-ark-manifest-missing", predicates)
 
 
 if __name__ == "__main__":

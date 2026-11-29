@@ -35,8 +35,17 @@ Safety -- the whole point of this module (issue #56):
   candidate ids are opaque one-way tokens -- ``dup-`` / ``cand-`` plus
   the first 12 hex characters of a SHA-256 over the local-only
   identifier(s). The owner can resolve a token locally by recomputing
-  it from their manifest; the public receipt reveals nothing about the
-  media behind it.
+  it from their manifest.
+* Honest limit of those tokens: they are *deterministic* one-way
+  tokens, not keyed ones. Anyone who already holds a given image can
+  compute its fingerprint, derive its record id, and recompute the
+  token -- so a token match in a published receipt discloses that that
+  known image is in the library (and, for a candidate token, whether
+  it qualifies). The receipt publishes no paths or hashes and nothing
+  about media the reader does not already hold; keyed tokens would
+  close even that membership test, but they need a key-management and
+  owner-resolution decision, which is the owner's call, not this
+  generator's.
 * ``redact()`` is applied as a final pass over every emitted string:
   full SHA-256 digests and absolute/home paths are stripped even if a
   future code path accidentally includes one.
@@ -148,9 +157,13 @@ def _opaque_token(prefix: str, *parts: str) -> str:
     Why: record ids are fingerprint prefixes, so publishing them (or
     anything reversible to them) would publish hash material. Hashing
     the identifier(s) with SHA-256 and keeping 12 hex characters gives a
-    stable, owner-resolvable token that reveals nothing about the media:
-    the owner recomputes it from their local manifest, nobody else can
-    invert it.
+    stable, owner-resolvable token: the owner recomputes it from their
+    local manifest, nobody else can invert it. It does NOT hide
+    membership from someone who already holds the media -- the token is
+    deterministic, so a holder of a known image can recompute it and
+    test whether that image is in the library. Only keyed tokens would
+    close that test, and those need a key-management decision by the
+    owner (see the module docstring).
     """
     digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
     return f"{prefix}-{digest[:12]}"
@@ -164,15 +177,36 @@ def stable_group_id(member_ids: Iterable[str]) -> str:
     return _opaque_token("dup", *sorted(member_ids))
 
 
-def stable_candidate_id(record_id: str, status: str = "processed") -> str:
+def _file_key(source_path: str, record_id: str = "") -> str:
+    """Per-file discriminator, computed from the source path at collection.
+
+    Why: a canonical file and its duplicate share one fingerprint (and
+    one record id, which is the fingerprint prefix). The source path is
+    the only thing that distinguishes the two files, so it is hashed
+    here into a 12-hex opaque key. The path itself is never stored in
+    the record and never published -- only this hash is kept, and only
+    as an input to the candidate token. When no source path is known
+    (an index row without one), the record id stands in; such records
+    were already deduplicated by id, so no collision survives.
+    """
+    basis = source_path or record_id
+    return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:12]
+
+
+def stable_candidate_id(
+    record_id: str, status: str = "processed", file_key: str = ""
+) -> str:
     """Stable id for a triptych candidate, derived from its record id.
 
-    Why the status is part of the token: a canonical file and its
-    duplicate share one record id (both are the fingerprint prefix), so
-    an id-only token would collide between the two files. Including the
-    status keeps the token per-file while staying opaque.
+    Why the file key is part of the token: a canonical file and its
+    duplicate share one record id (both are the fingerprint prefix) AND
+    the ``duplicate`` status, so a token over id + status alone would
+    collide between the two files -- the hand-off contract would list
+    two indistinguishable entries for one token. The per-file key (an
+    opaque hash of the source path, computed at collection; see
+    ``_file_key``) keeps the token per-file while staying opaque.
     """
-    return _opaque_token("cand", record_id, status)
+    return _opaque_token("cand", record_id, status, file_key)
 
 
 def _year_month(value: str) -> str:
@@ -281,6 +315,10 @@ def collect_records(manifest_path: Path, index_path: Path) -> List[Dict[str, Any
     def _absorb(record: Dict[str, Any], source_path: str) -> None:
         if record is None:
             return
+        # Per-file discriminator for the candidate token (see _file_key):
+        # without it, a canonical file and its duplicate would share
+        # one token. The path itself is never stored or published.
+        record["file_key"] = _file_key(source_path, record["id"])
         key = _dedupe_key(
             record["sha256"], record["status"], source_path, record["id"]
         )
@@ -305,8 +343,11 @@ def collect_records(manifest_path: Path, index_path: Path) -> List[Dict[str, Any
                 )
 
     if index_path.exists():
-        # load_index_records takes the out ROOT, not the index file.
-        for row in pc.load_index_records(index_path.parent):
+        # Read the index file the caller named: load_index_records
+        # defaults to <out_root>/index.jsonl, so pass the file
+        # explicitly -- otherwise a --index naming anything else
+        # silently reads the wrong file (or nothing at all).
+        for row in pc.load_index_records(index_path.parent, index_file=index_path):
             if not isinstance(row, dict):
                 continue
             record = _normalize_index_row(row)
@@ -430,7 +471,9 @@ def select_candidates(
             candidates.append(
                 {
                     "candidate_id": stable_candidate_id(
-                        record["id"], record["status"]
+                        record["id"],
+                        record["status"],
+                        record.get("file_key", ""),
                     ),
                     "predicates": list(predicates),
                 }
@@ -450,6 +493,23 @@ def load_photos_universe_config(config_path: Optional[str]) -> Dict[str, Any]:
             f"Config section 'photos-universe' must be an object: {config_path}"
         )
     return section
+
+
+def pipeline_out_dir(config_path: Optional[str]) -> str:
+    """Top-level ``"out"`` of a JSON config file: the pipeline's output dir.
+
+    Why: the capture pipeline writes its manifest/index beneath ``out``
+    (see ``process_captures.parse_args``, which applies config keys as
+    argument defaults), so when the caller does not name a manifest or
+    index explicitly, the generator's defaults must come from that same
+    directory -- not from the hard-coded ``.media-ark/``. Returns ""
+    when no config is given or it sets no string ``"out"``.
+    """
+    if not config_path:
+        return ""
+    config = pc.load_config_file(config_path)
+    raw_out = config.get("out", "")
+    return str(raw_out) if isinstance(raw_out, str) else ""
 
 
 def build_aggregate(
@@ -571,7 +631,12 @@ def render_markdown(
             "`tests/test_photos_universe_receipt.py`, not from the owner's "
             "real inventory. Regenerate against real evidence with "
             "`python3 src/media_ark/photos_universe.py --config "
-            ".config/process-captures.example.json`.",
+            ".config/process-captures.example.json --private-evidence-dir "
+            "<your-evidence-dir>` -- the example config leaves "
+            "`private_evidence_dir` empty, so without that flag (or a "
+            "configured directory) the receipt carries the "
+            "`private-evidence-dir-not-configured` blocker instead of an "
+            "evidence inventory.",
             "",
         ]
     inventory = aggregate["inventory"]
@@ -644,10 +709,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Optional JSON config file (photos-universe section)")
     parser.add_argument("--private-evidence-dir", type=str, default="",
                         help="Private Photos-recovery evidence directory (read-only)")
-    parser.add_argument("--manifest", type=str, default=DEFAULT_MANIFEST,
-                        help="Pipeline manifest.json (default: %(default)s)")
-    parser.add_argument("--index", type=str, default=DEFAULT_INDEX,
-                        help="Pipeline index.jsonl (default: %(default)s)")
+    parser.add_argument("--manifest", type=str, default="",
+                        help="Pipeline manifest.json (default: <pipeline out>/manifest.json)")
+    parser.add_argument("--index", type=str, default="",
+                        help="Pipeline index.jsonl (default: <pipeline out>/index.jsonl)")
     parser.add_argument("--aggregate-out", type=str, default="",
                         help="Directory for the aggregate + candidates JSON "
                         "(default: .media-ark/reports)")
@@ -698,12 +763,38 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"(known: {', '.join(KNOWN_PREDICATES)})"
             )
 
-    manifest_path = Path(args.manifest).expanduser()
-    index_path = Path(args.index).expanduser()
+    # Input defaults: an explicit CLI flag wins; otherwise derive the
+    # manifest/index from the configured pipeline output directory
+    # (config top-level "out", e.g. ".capture-automation"); only when
+    # neither is given fall back to the hard-coded .media-ark/ paths.
+    # (argparse defaults for --manifest/--index are "" precisely so an
+    # explicit flag can be told apart from no flag at all.)
+    pipeline_out = pipeline_out_dir(args.config)
+    manifest_raw = args.manifest or (
+        str(Path(pipeline_out) / "manifest.json") if pipeline_out else ""
+    )
+    index_raw = args.index or (
+        str(Path(pipeline_out) / "index.jsonl") if pipeline_out else ""
+    )
+    manifest_path = Path(manifest_raw or DEFAULT_MANIFEST).expanduser()
+    index_path = Path(index_raw or DEFAULT_INDEX).expanduser()
     aggregate_out = Path(aggregate_out_raw).expanduser()
     docs_out = Path(docs_out_raw).expanduser()
 
     evidence_configured = bool(evidence_dir_raw)
+    if evidence_configured:
+        # The private evidence directory is read-only by contract: no
+        # output may land inside it, or a generated receipt would
+        # overwrite private evidence. Reject before writing anything
+        # (this also covers the case where the directory does not exist
+        # yet -- _write_text would otherwise create it as a side effect).
+        evidence_root = Path(evidence_dir_raw).expanduser().resolve()
+        for out_path in (aggregate_out, docs_out):
+            if out_path.resolve().is_relative_to(evidence_root):
+                raise SystemExit(
+                    "Output path must not be inside the private evidence "
+                    f"directory: {out_path}"
+                )
     evidence: Optional[Dict[str, Any]] = None
     evidence_present = False
     if evidence_configured:

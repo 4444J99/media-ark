@@ -32,6 +32,15 @@ python3 src/media_ark/photos_universe.py \
 Add `--dry-run` to build the receipt without writing anything, and
 `--json-report` to print the aggregate JSON to stdout.
 
+When `--manifest` / `--index` are not given, they are derived from
+the config file's top-level `out` — the capture pipeline's output
+directory (`.capture-automation` in the example config) — because the
+pipeline writes its manifest/index beneath `out`. Explicit CLI flags
+always win over the derived paths. Outputs (`--aggregate-out`,
+`--docs-out`) inside the private evidence directory are rejected:
+the evidence directory is read-only, and a generated receipt must
+never overwrite private evidence.
+
 ## Configuration
 
 The `photos-universe` section of the JSON config file (see
@@ -69,17 +78,28 @@ predicate:
 - `not-duplicate` — its fingerprint is not shared with another file.
 - `ocr-present` — it has OCR/index text.
 
-## Tokens are opaque by design
+## Tokens are opaque by design — with one honest limit
 
 Record `id` values in this repo are the first 12 hex characters of the
 SHA-256 fingerprint, so raw ids, raw fingerprints, and raw paths are
 never published. Duplicate-group ids (`dup-…`) and candidate ids
 (`cand-…`) are one-way tokens: the first 12 hex characters of a
-SHA-256 over the local-only identifier(s). The owner resolves a token
-locally by recomputing it from their manifest; the public receipt
-reveals nothing about the media behind it. Every emitted string also
-passes through a final `redact()` pass that strips full SHA-256
-digests and absolute/home paths.
+SHA-256 over the local-only identifier(s), including a per-file key
+hashed from the source path, so a canonical file and its duplicate get
+distinct candidate tokens. The owner resolves a token locally by
+recomputing it from their manifest. Every emitted string also passes
+through a final `redact()` pass that strips full SHA-256 digests and
+absolute/home paths.
+
+The limit: the tokens are *deterministic*, not keyed. Anyone who
+already holds a given image can compute its fingerprint, derive its
+record id, and recompute the token — so a token match in a published
+receipt discloses that that known image is in the library (and, for a
+candidate token, whether it qualifies). The receipt publishes no paths
+or hashes and nothing about media the reader does not already hold.
+Keyed tokens would close even that membership test, but they need a
+key-management and owner-resolution decision, which is the owner's
+call, not this generator's.
 
 ## Owner gates (blockers)
 

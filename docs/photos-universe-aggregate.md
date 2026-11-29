@@ -2,9 +2,9 @@
 
 # Photos Universe aggregate receipt
 
-> **Sample receipt.** Generated from the test fixture in `tests/test_photos_universe_receipt.py`, not from the owner's real inventory. Regenerate against real evidence with `python3 src/media_ark/photos_universe.py --config .config/process-captures.example.json`.
+> **Sample receipt.** Generated from the test fixture in `tests/test_photos_universe_receipt.py`, not from the owner's real inventory. Regenerate against real evidence with `python3 src/media_ark/photos_universe.py --config .config/process-captures.example.json --private-evidence-dir <your-evidence-dir>` -- the example config leaves `private_evidence_dir` empty, so without that flag (or a configured directory) the receipt carries the `private-evidence-dir-not-configured` blocker instead of an evidence inventory.
 
-Generated: `2026-11-29T19:39:14.256800Z` (generator `media_ark.photos_universe`, schema v1`).
+Generated: `2026-11-29T20:37:10.611688Z` (generator `media_ark.photos_universe`, schema v1`).
 
 ## Inventory
 
