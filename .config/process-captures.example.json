@@ -11,5 +11,10 @@
   "watch_jitter": 0.2,
   "json_report_format": "json",
   "require_new": 1,
-  "fail_on_error": true
+  "fail_on_error": true,
+  "photos-universe": {
+    "private_evidence_dir": "",
+    "aggregate_out": ".media-ark/reports",
+    "candidate_predicates": ["image", "thumbnail-present", "not-duplicate", "ocr-present"]
+  }
 }

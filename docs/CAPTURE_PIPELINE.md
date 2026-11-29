@@ -63,3 +63,4 @@ python3 src/media_ark/process_captures.py data/captures/raw --out .media-ark --d
 3. Enable `--json-report` and optionally `--report` for machine-readable telemetry.
 4. Add post-hooks for downstream enrichment and archival.
 5. Run `--verify` on a schedule to catch drift.
+6. Run the Photos Universe receipt generator (`src/media_ark/photos_universe.py`, see `docs/PHOTOS_UNIVERSE.md`) after processing to publish aggregate inventory, duplicate proof, and triptych candidates without leaking private media.
